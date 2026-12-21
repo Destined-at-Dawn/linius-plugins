@@ -1,0 +1,50 @@
+name: 检查插件条目
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pip install --quiet jsonschema==4.23.0 PyYAML==6.0.2
+      - name: 核对格式、大小、SHA-256 和 SKILL.md
+        shell: python
+        run: |
+          import hashlib, io, json, pathlib, urllib.request, zipfile
+          import jsonschema, yaml
+          schema = json.loads(pathlib.Path("schema/plugin.schema.json").read_text(encoding="utf-8"))
+          bad = 0
+          for path in sorted(pathlib.Path("plugins").iterdir()):
+              if path.name == ".gitkeep":
+                  continue
+              try:
+                  assert path.is_file() and not path.is_symlink() and path.suffix == ".json", "plugins 里只能放 .json 文件"
+                  row = json.loads(path.read_text(encoding="utf-8"))
+                  jsonschema.validate(row, schema)
+                  assert path.stem == row["id"], "文件名需要等于 id"
+                  url = "https://github.com/{repo}/releases/download/{tag}/{asset}".format(**row)
+                  with urllib.request.urlopen(url, timeout=60) as reply:
+                      body = reply.read(row["size"] + 1)
+                  assert len(body) == row["size"], "size 和 Release 里的文件不一致"
+                  assert hashlib.sha256(body).hexdigest() == row["sha256"], "sha256 和 Release 里的文件不一致"
+                  with zipfile.ZipFile(io.BytesIO(body)) as pack:
+                      found = [i for i in pack.infolist() if i.filename.split("/")[-1] == "SKILL.md"]
+                      assert len(found) == 1, "ZIP 里需要正好一个 SKILL.md"
+                      assert found[0].file_size <= 512 * 1024, "SKILL.md 需小于 512 KB"
+                      text = pack.read(found[0]).decode("utf-8-sig")
+                  assert text.startswith("---"), "SKILL.md 开头需要 --- 包住的 name 和 description"
+                  head = yaml.safe_load(text.split("---", 2)[1])
+                  assert str(head.get("name", "")).lower() == row["id"], "SKILL.md 的 name 需要等于 id"
+                  assert head.get("description"), "SKILL.md 缺少 description"
+                  print("通过", path.name)
+              except Exception as error:
+                  bad += 1
+                  print(f"::error file={path}::{type(error).__name__}: {str(error).splitlines()[0] if str(error) else ''}")
+          raise SystemExit(1 if bad else 0)

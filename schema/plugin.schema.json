@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Linius 第三方插件条目",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "kind",
+    "version",
+    "name",
+    "summary",
+    "author",
+    "license",
+    "repo",
+    "tag",
+    "asset",
+    "size",
+    "sha256",
+    "min_linius",
+    "needs"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "description": "等于 SKILL.md 里的 name，也等于文件名",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+    },
+    "kind": {
+      "enum": [
+        "skill"
+      ],
+      "description": "目前只收技能"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20,
+      "description": "2 到 4 段数字，不带 v",
+      "pattern": "^\\d{1,3}(\\.\\d{1,4}){1,3}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 60,
+      "description": "显示的名称"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "description": "一两句话说明能做什么"
+    },
+    "author": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "作者"
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "SPDX 许可证标识，例如 MIT"
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140,
+      "description": "GitHub 仓库，写成 作者/仓库名",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$"
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "Release 的标签",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$"
+    },
+    "asset": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 155,
+      "description": "Release 里 ZIP 的文件名",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,150}\\.zip$"
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 33554432,
+      "description": "ZIP 的字节数"
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "ZIP 的 SHA-256，小写",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "min_linius": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20,
+      "description": "最低 Linius 版本",
+      "pattern": "^\\d{1,3}(\\.\\d{1,4}){1,3}$"
+    },
+    "needs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 60
+      },
+      "description": "使用前要准备的东西，没有就写 []"
+    }
+  }
+}
