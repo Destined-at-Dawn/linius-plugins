@@ -24,7 +24,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 63,
-      "description": "等于 SKILL.md 里的 name，也等于文件名",
+      "description": "等于 SKILL.md 里的 name（小写）",
       "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
     },
     "kind": {
@@ -114,6 +114,16 @@
         "maxLength": 60
       },
       "description": "使用前要准备的东西，没有就写 []"
+    },
+    "stars": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "GitHub 仓库 Star 数量"
+    },
+    "updated_at": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "Release 资产最后更新时间（ISO-8601）"
     }
   }
 }

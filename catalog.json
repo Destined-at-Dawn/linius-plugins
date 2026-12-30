@@ -1,5 +1,8 @@
 {
- "schema": 1,
- "catalog": "eyJwbHVnaW5zIjpbXSwic2VyaWFsIjoxfQ==",
- "signature": "nPsWYiCtRZKBCsdNaOl6ipsNNf0GSOV2H0ZWa/UQKRpIAVecjgu96zIuoaGkg5uzrR7wzoy7n5NdIArNZTk2Aw=="
+  "schema": 2,
+  "mode": "topic-auto",
+  "topic": "linius-plugin",
+  "serial": 2,
+  "generated": "2026-12-30T14:15:14Z",
+  "plugins": []
 }

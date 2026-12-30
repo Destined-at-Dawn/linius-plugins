@@ -1,50 +1,175 @@
-name: 检查插件条目
+name: 检查目录配置与仓库合规
+
 on:
   pull_request:
   push:
     branches: [main]
+
 permissions:
   contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: 检出仓库
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: pip install --quiet jsonschema==4.23.0 PyYAML==6.0.2
-      - name: 核对格式、大小、SHA-256 和 SKILL.md
+          fetch-depth: 0
+
+      - name: 安装校验依赖
+        run: pip install --quiet jsonschema==4.23.0
+
+      - name: 校验目录格式、黑名单、零脚本红线与 PR 规则
         shell: python
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
         run: |
-          import hashlib, io, json, pathlib, urllib.request, zipfile
-          import jsonschema, yaml
-          schema = json.loads(pathlib.Path("schema/plugin.schema.json").read_text(encoding="utf-8"))
-          bad = 0
-          for path in sorted(pathlib.Path("plugins").iterdir()):
-              if path.name == ".gitkeep":
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          import jsonschema
+
+          ROOT = pathlib.Path(".").resolve()
+          FORBIDDEN_EXTS = {
+              ".py", ".pyc", ".pyd",
+              ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+              ".sh", ".ps1", ".bat", ".cmd",
+              ".kt", ".java", ".c", ".cpp", ".h", ".hpp",
+              ".go", ".rs", ".cs", ".rb", ".php", ".pl",
+              ".exe", ".dll", ".so", ".dylib", ".asar",
+          }
+          CORNER_BRACKETS = ("\u300c", "\u300d", "\u300e", "\u300f")
+          errors: list[str] = []
+
+          # 1. 校验 blocklist.json
+          try:
+              blocklist_schema = json.loads(
+                  pathlib.Path("schema/blocklist.schema.json").read_text(encoding="utf-8")
+              )
+              blocklist_data = json.loads(
+                  pathlib.Path("blocklist.json").read_text(encoding="utf-8")
+              )
+              jsonschema.validate(blocklist_data, blocklist_schema)
+              print("通过：blocklist.json 格式校验")
+          except Exception as exc:
+              errors.append(f"blocklist.json 校验失败：{exc}")
+
+          # 2. 校验 catalog.json（Schema 2 + 每条插件）
+          try:
+              plugin_schema = json.loads(
+                  pathlib.Path("schema/plugin.schema.json").read_text(encoding="utf-8")
+              )
+              catalog = json.loads(pathlib.Path("catalog.json").read_text(encoding="utf-8"))
+              if not isinstance(catalog, dict):
+                  raise ValueError("catalog.json 顶层必须是 JSON 对象")
+              expected_keys = {"schema", "mode", "topic", "serial", "generated", "plugins"}
+              if set(catalog.keys()) != expected_keys:
+                  raise ValueError(
+                      f"catalog.json 顶层字段不匹配：期望 {sorted(expected_keys)}，实际 {sorted(catalog.keys())}"
+                  )
+              if catalog["schema"] != 2:
+                  raise ValueError(f"catalog.json schema 必须为 2，当前为 {catalog['schema']!r}")
+              if catalog["mode"] != "topic-auto":
+                  raise ValueError(f"catalog.json mode 必须为 topic-auto，当前为 {catalog['mode']!r}")
+              if catalog["topic"] != "linius-plugin":
+                  raise ValueError(f"catalog.json topic 必须为 linius-plugin，当前为 {catalog['topic']!r}")
+              serial = catalog["serial"]
+              if not isinstance(serial, int) or isinstance(serial, bool) or serial < 1:
+                  raise ValueError(f"catalog.json serial 必须为正整数，当前为 {serial!r}")
+              generated = catalog["generated"]
+              if not isinstance(generated, str) or not (1 <= len(generated) <= 40):
+                  raise ValueError("catalog.json generated 必须为 1 到 40 字符的 ISO-8601 字符串")
+              plugins = catalog["plugins"]
+              if not isinstance(plugins, list):
+                  raise ValueError("catalog.json plugins 必须是数组")
+              seen_ids: set[str] = set()
+              for idx, row in enumerate(plugins):
+                  jsonschema.validate(row, plugin_schema)
+                  pid = row["id"]
+                  if pid in seen_ids:
+                      raise ValueError(f"catalog.json 存在重复插件 ID：{pid}（索引 {idx}）")
+                  seen_ids.add(pid)
+              print(f"通过：catalog.json Schema 2 校验（共 {len(plugins)} 条插件）")
+          except Exception as exc:
+              errors.append(f"catalog.json 校验失败：{exc}")
+
+          # 3. 公开仓零可执行源码文件与禁直角引号校验
+          exec_files: list[str] = []
+          for path in sorted(ROOT.rglob("*")):
+              rel = path.relative_to(ROOT).as_posix()
+              if rel == ".git" or rel.startswith(".git/"):
                   continue
-              try:
-                  assert path.is_file() and not path.is_symlink() and path.suffix == ".json", "plugins 里只能放 .json 文件"
-                  row = json.loads(path.read_text(encoding="utf-8"))
-                  jsonschema.validate(row, schema)
-                  assert path.stem == row["id"], "文件名需要等于 id"
-                  url = "https://github.com/{repo}/releases/download/{tag}/{asset}".format(**row)
-                  with urllib.request.urlopen(url, timeout=60) as reply:
-                      body = reply.read(row["size"] + 1)
-                  assert len(body) == row["size"], "size 和 Release 里的文件不一致"
-                  assert hashlib.sha256(body).hexdigest() == row["sha256"], "sha256 和 Release 里的文件不一致"
-                  with zipfile.ZipFile(io.BytesIO(body)) as pack:
-                      found = [i for i in pack.infolist() if i.filename.split("/")[-1] == "SKILL.md"]
-                      assert len(found) == 1, "ZIP 里需要正好一个 SKILL.md"
-                      assert found[0].file_size <= 512 * 1024, "SKILL.md 需小于 512 KB"
-                      text = pack.read(found[0]).decode("utf-8-sig")
-                  assert text.startswith("---"), "SKILL.md 开头需要 --- 包住的 name 和 description"
-                  head = yaml.safe_load(text.split("---", 2)[1])
-                  assert str(head.get("name", "")).lower() == row["id"], "SKILL.md 的 name 需要等于 id"
-                  assert head.get("description"), "SKILL.md 缺少 description"
-                  print("通过", path.name)
-              except Exception as error:
-                  bad += 1
-                  print(f"::error file={path}::{type(error).__name__}: {str(error).splitlines()[0] if str(error) else ''}")
-          raise SystemExit(1 if bad else 0)
+              if path.is_symlink():
+                  errors.append(f"禁止提交符号链接：{rel}")
+                  continue
+              if not path.is_file():
+                  continue
+              if rel.startswith(".github/workflows/") and path.suffix.lower() in (".yml", ".yaml"):
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  if any(ch in text for ch in CORNER_BRACKETS):
+                      errors.append(f"禁止使用直角引号：{rel}")
+                  continue
+              if path.suffix.lower() in FORBIDDEN_EXTS:
+                  exec_files.append(rel)
+              else:
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  if any(ch in text for ch in CORNER_BRACKETS):
+                      errors.append(f"禁止使用直角引号：{rel}")
+
+          if exec_files:
+              errors.append(
+                  f"公开仓禁止存放可执行源码文件（检测到 {len(exec_files)} 个）：{', '.join(exec_files)}"
+              )
+          else:
+              print("通过：公开仓可执行源码文件数量为 0")
+
+          # 4. PR 规则检查：禁止修改 catalog.json 或在 plugins/ 下新增文件
+          if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+              base_ref = os.environ.get("GITHUB_BASE_REF", "main").strip() or "main"
+              diff_range = f"origin/{base_ref}...HEAD"
+              res = subprocess.run(
+                  ["git", "diff", "--name-status", diff_range],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if res.returncode != 0:
+                  res = subprocess.run(
+                      ["git", "diff", "--name-status", "HEAD~1...HEAD"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+              if res.returncode != 0:
+                  errors.append(f"无法获取 PR 变更文件列表：{res.stderr.strip()}")
+              else:
+                  before_pr_errors = len(errors)
+                  for line in res.stdout.splitlines():
+                      if not line.strip():
+                          continue
+                      parts = line.split("\t")
+                      status = parts[0]
+                      changed_paths = parts[1:]
+                      for changed in changed_paths:
+                          if changed == "catalog.json":
+                              errors.append(
+                                  "无需提 PR 修改 catalog.json：请给你的公开插件仓库添加 linius-plugin Topic，目录将在约 30 分钟内自动扫描上架。"
+                              )
+                          if changed.startswith("plugins/") and not status.startswith("D"):
+                              errors.append(
+                                  f"已停用 plugins/ 手工登记（检测到 {changed}）：无需提 PR，给公开插件仓库添加 linius-plugin Topic 即可自动上架。"
+                              )
+                  if len(errors) == before_pr_errors:
+                      print("通过：PR 变更路径校验")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)

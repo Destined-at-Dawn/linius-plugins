@@ -1,0 +1,675 @@
+name: 自动扫描主题插件目录
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - blocklist.json
+      - schema/plugin.schema.json
+      - .github/workflows/scan.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog-sync
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出目录仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装校验依赖
+        run: pip install --quiet jsonschema==4.23.0 PyYAML==6.0.2
+
+      - name: 扫描主题仓库并生成 catalog.json
+        shell: python
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          import base64
+          from datetime import datetime, timezone
+          import hashlib
+          import io
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          import zipfile
+
+          import jsonschema
+          import yaml
+
+          TOPIC = "linius-plugin"
+          SELF_REPO = "destined-at-dawn/linius-plugins"
+          MAX_PAGES = 10
+          MAX_ZIP_SIZE = 33554432
+          MAX_SKILL_SIZE = 512 * 1024
+          MAX_UNPACKED_SIZE = 96 * 1024 * 1024
+          MAX_ZIP_FILES = 400
+
+          VERSION_RE = re.compile(r"^\d{1,3}(\.\d{1,4}){1,3}$")
+          ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
+          ASSET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,150}\.zip$")
+          TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$")
+          REPO_RE = re.compile(
+              r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$"
+          )
+          FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
+          CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+          CTRL_DROP_RE = re.compile(r"[\x00-\x1f\x7f]")
+          MULTI_SPACE_RE = re.compile(r" {2,}")
+
+          RESERVED_IDS = frozenset({
+              "mimi-learning",
+              "xiaoe",
+              "tuantuan",
+              "campus-efficiency",
+              "markitdown",
+              "wechat-auto-sync",
+              "qq-chat",
+              "qq-dynamics",
+              "chat-analysis",
+              "unified-chat-reader",
+              "wzstudy",
+              "deskbox-bridge",
+              "liniform-studio",
+              "format-chameleon",
+              "recording-desk",
+              "scheduled-runs",
+              "worktree-lanes",
+              "gov-doc-format",
+              "gezi-bridge",
+              "kingfisher-dl",
+          })
+
+          TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+          plugin_schema = json.loads(
+              pathlib.Path("schema/plugin.schema.json").read_text(encoding="utf-8")
+          )
+          blocklist_schema = json.loads(
+              pathlib.Path("schema/blocklist.schema.json").read_text(encoding="utf-8")
+          )
+          blocklist_path = pathlib.Path("blocklist.json")
+          blocklist = (
+              json.loads(blocklist_path.read_text(encoding="utf-8"))
+              if blocklist_path.is_file()
+              else {"schema": 1, "repos": [], "owners": [], "ids": [], "notes": {}}
+          )
+          jsonschema.validate(blocklist, blocklist_schema)
+
+          blocked_repos = {s.strip().lower() for s in blocklist.get("repos", []) if isinstance(s, str)}
+          blocked_owners = {s.strip().lower() for s in blocklist.get("owners", []) if isinstance(s, str)}
+          blocked_ids = {s.strip().lower() for s in blocklist.get("ids", []) if isinstance(s, str)}
+
+
+          def is_blocked(repo_full: str, plugin_id: str | None = None) -> bool:
+              repo_key = repo_full.strip().lower()
+              owner = repo_key.split("/", 1)[0] if "/" in repo_key else ""
+              if repo_key == SELF_REPO or repo_key in blocked_repos or owner in blocked_owners:
+                  return True
+              if plugin_id is not None and plugin_id.strip().lower() in blocked_ids:
+                  return True
+              return False
+
+
+          def clean_text(value: object) -> str:
+              if value is None:
+                  return ""
+              text = str(value)
+              text = CTRL_WS_RE.sub(" ", text)
+              text = CTRL_DROP_RE.sub("", text)
+              text = MULTI_SPACE_RE.sub(" ", text)
+              return text.strip()
+
+
+          def parse_iso(ts: str) -> datetime | None:
+              if not ts:
+                  return None
+              try:
+                  dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=timezone.utc)
+                  return dt
+              except ValueError:
+                  return None
+
+
+          def load_old_catalog(path: pathlib.Path) -> tuple[int, int, str, str, list[dict]]:
+              if not path.is_file():
+                  return 0, 0, "", "", []
+              raw = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(raw, dict):
+                  return 0, 0, "", "", []
+              schema_ver = int(raw.get("schema") or 0)
+              if schema_ver == 1 and isinstance(raw.get("catalog"), str):
+                  try:
+                      inner = json.loads(base64.b64decode(raw["catalog"]).decode("utf-8"))
+                  except Exception:
+                      return 1, 0, "", "", []
+                  serial = int(inner.get("serial") or 0) if isinstance(inner, dict) else 0
+                  plugins = inner.get("plugins") if isinstance(inner, dict) and isinstance(inner.get("plugins"), list) else []
+                  return 1, serial, "", "", plugins
+              if schema_ver == 2:
+                  serial = int(raw.get("serial") or 0)
+                  mode = str(raw.get("mode") or "")
+                  topic = str(raw.get("topic") or "")
+                  plugins = raw.get("plugins") if isinstance(raw.get("plugins"), list) else []
+                  return 2, serial, mode, topic, plugins
+              serial = int(raw.get("serial") or 0)
+              plugins = raw.get("plugins") if isinstance(raw.get("plugins"), list) else []
+              return schema_ver, serial, "", "", plugins
+
+
+          def github_get_json(url: str, timeout: int = 30) -> tuple[int, dict | None, str]:
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "linius-plugins-scanner/2",
+              }
+              if TOKEN:
+                  headers["Authorization"] = f"Bearer {TOKEN}"
+              last_err = ""
+              for attempt in range(2):
+                  req = urllib.request.Request(url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          body = resp.read().decode("utf-8")
+                          return resp.status, json.loads(body), ""
+                  except urllib.error.HTTPError as exc:
+                      status = exc.code
+                      last_err = f"HTTP {status}"
+                      if status == 404:
+                          return 404, None, last_err
+                      if status in (429, 500, 502, 503, 504) and attempt == 0:
+                          time.sleep(2)
+                          continue
+                      return status, None, last_err
+                  except Exception as exc:
+                      last_err = f"{type(exc).__name__}: {exc}"
+                      if attempt == 0:
+                          time.sleep(2)
+                          continue
+                      return 0, None, last_err
+              return 0, None, last_err
+
+
+          def download_zip(url: str, expected_size: int) -> tuple[bytes | None, bool, str]:
+              headers = {"User-Agent": "linius-plugins-scanner/2"}
+              last_err = ""
+              transient = False
+              for attempt in range(2):
+                  req = urllib.request.Request(url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          body = resp.read(MAX_ZIP_SIZE + 1)
+                          if len(body) > MAX_ZIP_SIZE:
+                              return None, False, "ZIP 超过 32 MB 上限"
+                          if len(body) != expected_size:
+                              return None, False, f"ZIP 大小不符（声明 {expected_size}，实际 {len(body)}）"
+                          return body, False, ""
+                  except urllib.error.HTTPError as exc:
+                      last_err = f"HTTP {exc.code}"
+                      transient = exc.code in (408, 429, 500, 502, 503, 504)
+                      if transient and attempt == 0:
+                          time.sleep(2)
+                          continue
+                      return None, transient, last_err
+                  except Exception as exc:
+                      last_err = f"{type(exc).__name__}: {exc}"
+                      transient = True
+                      if attempt == 0:
+                          time.sleep(2)
+                          continue
+                      return None, True, last_err
+              return None, transient, last_err
+
+
+          def pick_zip_asset(assets: list, repo_name: str) -> dict | None:
+              valid = []
+              for asset in assets:
+                  if not isinstance(asset, dict):
+                      continue
+                  name = str(asset.get("name") or "").strip()
+                  size = asset.get("size")
+                  dl_url = str(asset.get("browser_download_url") or "").strip()
+                  if (
+                      not name
+                      or not ASSET_RE.match(name)
+                      or not isinstance(size, int)
+                      or isinstance(size, bool)
+                      or size < 1
+                      or size > MAX_ZIP_SIZE
+                      or not dl_url
+                  ):
+                      continue
+                  valid.append(asset)
+              if not valid:
+                  return None
+              preferred = f"{repo_name}.zip"
+              preferred_lower = preferred.lower()
+              valid.sort(
+                  key=lambda a: (
+                      0 if a["name"] == preferred else (1 if a["name"].lower() == preferred_lower else 2),
+                      a["name"].lower(),
+                      a["name"],
+                  )
+              )
+              return valid[0]
+
+
+          def valid_reusable_row(row: dict) -> bool:
+              if not isinstance(row, dict):
+                  return False
+              repo = str(row.get("repo") or "")
+              pid = str(row.get("id") or "").lower()
+              if not repo or not pid or pid in RESERVED_IDS or is_blocked(repo, pid):
+                  return False
+              try:
+                  jsonschema.validate(row, plugin_schema)
+                  return True
+              except Exception:
+                  return False
+
+
+          catalog_path = pathlib.Path("catalog.json")
+          old_schema, old_serial, old_mode, old_topic, old_plugins = load_old_catalog(catalog_path)
+          old_by_repo: dict[str, dict] = {}
+          old_owner_by_id: dict[str, str] = {}
+          for row in old_plugins:
+              if isinstance(row, dict) and isinstance(row.get("repo"), str):
+                  rkey = row["repo"].strip().lower()
+                  old_by_repo[rkey] = row
+                  if isinstance(row.get("id"), str):
+                      old_owner_by_id[row["id"].strip().lower()] = rkey
+
+          repos_list: list[dict] = []
+          seen_repo_keys: set[str] = set()
+          partial = False
+
+          for page in range(1, MAX_PAGES + 1):
+              search_url = (
+                  f"https://api.github.com/search/repositories"
+                  f"?q=topic:{TOPIC}+archived:false+fork:false"
+                  f"&sort=stars&order=desc&per_page=100&page={page}"
+              )
+              status, data, err = github_get_json(search_url)
+              if status != 200 or not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                  if page == 1:
+                      print(f"::error::GitHub 搜索第 1 页失败（{err}），中止同步以保护现有目录")
+                      sys.exit(1)
+                  print(f"::warning::GitHub 搜索第 {page} 页失败（{err}），保留旧目录未扫描条目")
+                  partial = True
+                  break
+              if data.get("incomplete_results"):
+                  print("::warning::GitHub 搜索返回 incomplete_results=true，将保留旧目录未出现条目")
+                  partial = True
+              items = data["items"]
+              for item in items:
+                  if not isinstance(item, dict):
+                      continue
+                  full_name = str(item.get("full_name") or "").strip()
+                  rkey = full_name.lower()
+                  if full_name and rkey not in seen_repo_keys:
+                      seen_repo_keys.add(rkey)
+                      repos_list.append(item)
+              total_count = int(data.get("total_count") or 0)
+              if len(items) < 100 or len(seen_repo_keys) >= total_count:
+                  break
+
+          print(f"搜索完成：发现 {len(repos_list)} 个候选仓库（partial={partial}）")
+
+          candidates: list[dict] = []
+          scanned_repo_keys: set[str] = set()
+
+          for item in repos_list:
+              full_name = str(item.get("full_name") or "").strip()
+              rkey = full_name.lower()
+              if not full_name or not REPO_RE.match(full_name):
+                  continue
+              if item.get("archived") or item.get("fork") or item.get("disabled") or item.get("private"):
+                  continue
+              if is_blocked(full_name):
+                  print(f"跳过黑名单或本仓库：{full_name}")
+                  continue
+
+              scanned_repo_keys.add(rkey)
+              repo_name = str(item.get("name") or full_name.split("/", 1)[1]).strip()
+              owner_login = str((item.get("owner") or {}).get("login") or full_name.split("/", 1)[0]).strip()
+              stars = max(0, int(item.get("stargazers_count") or 0))
+              created_at = str(item.get("created_at") or "").strip()
+              gh_license_obj = item.get("license") or {}
+              gh_spdx = clean_text(gh_license_obj.get("spdx_id") or "")
+              if gh_spdx.upper() == "NOASSERTION" or len(gh_spdx) > 64:
+                  gh_spdx = ""
+
+              old_row = old_by_repo.get(rkey)
+
+              rel_url = f"https://api.github.com/repos/{full_name}/releases/latest"
+              rel_status, rel_data, rel_err = github_get_json(rel_url)
+              if rel_status == 404:
+                  continue
+              if rel_status != 200 or not isinstance(rel_data, dict):
+                  print(f"::warning::获取 {full_name} 最新 Release 失败（{rel_err}）")
+                  if old_row and valid_reusable_row(old_row):
+                      kept = dict(old_row)
+                      kept["stars"] = stars
+                      if gh_spdx:
+                          kept["license"] = gh_spdx
+                      candidates.append({"row": kept, "created_at": created_at, "repo_key": rkey})
+                      print(f"沿用旧条目（Release 接口临时错误）：{full_name}")
+                  continue
+
+              if rel_data.get("draft") or rel_data.get("prerelease"):
+                  continue
+              tag = str(rel_data.get("tag_name") or "").strip()
+              if not tag or not TAG_RE.match(tag):
+                  continue
+              version = tag[1:] if tag[:1] in ("v", "V") else tag
+              if not VERSION_RE.match(version):
+                  print(f"::warning::跳过 {full_name}：tag {tag} 解析的版本号 {version} 不合规")
+                  continue
+
+              assets = rel_data.get("assets")
+              if not isinstance(assets, list):
+                  continue
+              chosen = pick_zip_asset(assets, repo_name)
+              if not chosen:
+                  continue
+
+              asset_name = str(chosen["name"]).strip()
+              asset_size = int(chosen["size"])
+              asset_updated = clean_text(chosen.get("updated_at") or rel_data.get("published_at") or "")[:40]
+              download_url = str(chosen["browser_download_url"]).strip()
+
+              # 增量缓存复用判断
+              can_reuse = False
+              if old_row and valid_reusable_row(old_row):
+                  if (
+                      old_row.get("tag") == tag
+                      and old_row.get("asset") == asset_name
+                      and old_row.get("size") == asset_size
+                  ):
+                      old_updated = str(old_row.get("updated_at") or "").strip()
+                      old_dt = parse_iso(old_updated)
+                      new_dt = parse_iso(asset_updated)
+                      if old_dt is not None and new_dt is not None and new_dt <= old_dt:
+                          can_reuse = True
+                      elif not old_updated and not asset_updated:
+                          can_reuse = True
+
+              if can_reuse and old_row is not None:
+                  reused = {
+                      "id": old_row["id"],
+                      "kind": old_row["kind"],
+                      "version": version,
+                      "name": old_row["name"],
+                      "summary": old_row["summary"],
+                      "author": old_row["author"],
+                      "license": gh_spdx if gh_spdx else old_row["license"],
+                      "repo": full_name,
+                      "tag": tag,
+                      "asset": asset_name,
+                      "size": asset_size,
+                      "sha256": old_row["sha256"],
+                      "min_linius": old_row["min_linius"],
+                      "needs": list(old_row["needs"]),
+                      "stars": stars,
+                  }
+                  kept_updated = str(old_row.get("updated_at") or asset_updated).strip()[:40]
+                  if kept_updated:
+                      reused["updated_at"] = kept_updated
+                  try:
+                      jsonschema.validate(reused, plugin_schema)
+                      candidates.append({"row": reused, "created_at": created_at, "repo_key": rkey})
+                      print(f"缓存复用：{full_name}@{tag} ({reused['id']})")
+                      continue
+                  except Exception:
+                      pass
+
+              body, is_transient, dl_err = download_zip(download_url, asset_size)
+              if body is None:
+                  print(f"::warning::下载 {full_name} 资产 {asset_name} 失败（{dl_err}）")
+                  if is_transient and old_row and valid_reusable_row(old_row):
+                      kept = dict(old_row)
+                      kept["stars"] = stars
+                      if gh_spdx:
+                          kept["license"] = gh_spdx
+                      candidates.append({"row": kept, "created_at": created_at, "repo_key": rkey})
+                      print(f"沿用旧条目（下载临时错误）：{full_name}")
+                  continue
+
+              sha256 = hashlib.sha256(body).hexdigest()
+
+              try:
+                  with zipfile.ZipFile(io.BytesIO(body)) as pack:
+                      members = [
+                          i for i in pack.infolist()
+                          if not i.is_dir() and not i.filename.startswith("__MACOSX/")
+                      ]
+                      if len(members) > MAX_ZIP_FILES:
+                          raise ValueError("ZIP 内文件数量超过上限")
+                      if sum(i.file_size for i in members) > MAX_UNPACKED_SIZE:
+                          raise ValueError("ZIP 解压总大小超过上限")
+                      for info in members:
+                          if "\\" in info.filename or info.filename.startswith("/"):
+                              raise ValueError(f"ZIP 含不安全路径：{info.filename}")
+                          segs = info.filename.split("/")
+                          if any(s in ("", ".", "..") for s in segs):
+                              raise ValueError(f"ZIP 含不安全路径：{info.filename}")
+                          if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                              raise ValueError(f"ZIP 含符号链接：{info.filename}")
+                          if segs[-1] == "livis-plugin.json":
+                              raise ValueError("第三方技能包不能包含 livis-plugin.json")
+                      skill_members = [i for i in members if i.filename.rsplit("/", 1)[-1] == "SKILL.md"]
+                      if len(skill_members) != 1:
+                          raise ValueError(f"ZIP 里必须恰好包含 1 个 SKILL.md（当前 {len(skill_members)} 个）")
+                      if skill_members[0].file_size > MAX_SKILL_SIZE:
+                          raise ValueError("SKILL.md 超过 512 KB 上限")
+                      raw_skill = pack.read(skill_members[0])
+                      if len(raw_skill) > MAX_SKILL_SIZE:
+                          raise ValueError("SKILL.md 解压后超过 512 KB 上限")
+                      skill_text = raw_skill.decode("utf-8-sig")
+
+                  match = FRONTMATTER_RE.match(skill_text)
+                  if not match:
+                      raise ValueError("SKILL.md 开头缺少 --- 包住的 YAML frontmatter")
+                  head = yaml.safe_load(match.group(1))
+                  if not isinstance(head, dict):
+                      raise ValueError("SKILL.md frontmatter 必须是键值映射")
+
+                  raw_name = head.get("name")
+                  if not isinstance(raw_name, str):
+                      raise ValueError("SKILL.md 的 name 必须是字符串")
+                  raw_id = clean_text(raw_name)
+                  plugin_id = raw_id.lower()
+                  if not ID_RE.match(plugin_id):
+                      raise ValueError(f"SKILL.md 的 name 不符合 ID 规范：{raw_id!r}")
+                  if plugin_id in RESERVED_IDS:
+                      raise ValueError(f"插件 ID 与 Linius 内置功能冲突：{plugin_id}")
+                  if is_blocked(full_name, plugin_id):
+                      raise ValueError(f"插件 ID 命中黑名单：{plugin_id}")
+
+                  raw_desc = head.get("description")
+                  if not isinstance(raw_desc, str):
+                      raise ValueError("SKILL.md 的 description 必须是字符串")
+                  summary = clean_text(raw_desc)
+                  if not (1 <= len(summary) <= 300):
+                      raise ValueError("SKILL.md 的 description 长度须在 1 到 300 字符之间")
+
+                  raw_title = head.get("title")
+                  if raw_title is not None and not isinstance(raw_title, str):
+                      raise ValueError("SKILL.md 的 title 必须是字符串")
+                  display_name = clean_text(raw_title) if isinstance(raw_title, str) and clean_text(raw_title) else raw_id
+                  if not (1 <= len(display_name) <= 60):
+                      raise ValueError("插件显示名称长度须在 1 到 60 字符之间")
+
+                  raw_author = head.get("author")
+                  if raw_author is not None and not isinstance(raw_author, str):
+                      raise ValueError("SKILL.md 的 author 必须是字符串")
+                  author = clean_text(raw_author) if isinstance(raw_author, str) and clean_text(raw_author) else owner_login
+                  if not (1 <= len(author) <= 80):
+                      raise ValueError("author 长度须在 1 到 80 字符之间")
+
+                  license_id = gh_spdx
+                  if not license_id:
+                      fm_lic = head.get("license")
+                      if isinstance(fm_lic, str):
+                          cleaned_lic = clean_text(fm_lic)
+                          if (
+                              cleaned_lic
+                              and cleaned_lic.upper() != "NOASSERTION"
+                              and 1 <= len(cleaned_lic) <= 64
+                          ):
+                              license_id = cleaned_lic
+                  if not license_id:
+                      raise ValueError("缺少有效开源许可证（仓库 LICENSE 或 SKILL.md license 字段）")
+
+                  raw_min = head.get("min_linius")
+                  if raw_min is None or (isinstance(raw_min, str) and not raw_min.strip()):
+                      min_linius = "0.8.0"
+                  elif isinstance(raw_min, bool):
+                      raise ValueError("min_linius 不能是布尔值")
+                  else:
+                      min_linius = clean_text(raw_min)
+                      if not VERSION_RE.match(min_linius):
+                          raise ValueError(f"min_linius 格式不合规：{min_linius!r}")
+
+                  raw_needs = head.get("needs")
+                  if raw_needs is None:
+                      needs: list[str] = []
+                  else:
+                      if not isinstance(raw_needs, list) or len(raw_needs) > 8:
+                          raise ValueError("needs 须为不超过 8 项的字符串列表")
+                      needs = []
+                      for entry in raw_needs:
+                          if not isinstance(entry, str):
+                              raise ValueError("needs 列表中每一项都必须是字符串")
+                          cleaned_item = clean_text(entry)
+                          if not (1 <= len(cleaned_item) <= 60):
+                              raise ValueError("needs 单项长度须在 1 到 60 字符之间")
+                          needs.append(cleaned_item)
+
+                  row = {
+                      "id": plugin_id,
+                      "kind": "skill",
+                      "version": version,
+                      "name": display_name,
+                      "summary": summary,
+                      "author": author,
+                      "license": license_id,
+                      "repo": full_name,
+                      "tag": tag,
+                      "asset": asset_name,
+                      "size": asset_size,
+                      "sha256": sha256,
+                      "min_linius": min_linius,
+                      "needs": needs,
+                      "stars": stars,
+                  }
+                  if asset_updated:
+                      row["updated_at"] = asset_updated
+
+                  jsonschema.validate(row, plugin_schema)
+                  candidates.append({"row": row, "created_at": created_at, "repo_key": rkey})
+                  print(f"收录通过：{full_name}@{tag} -> {plugin_id}")
+              except Exception as exc:
+                  msg = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                  print(f"::warning::跳过 {full_name}@{tag}：{msg}")
+
+          if partial:
+              for rkey, old_row in old_by_repo.items():
+                  if rkey not in scanned_repo_keys and valid_reusable_row(old_row):
+                      candidates.append({
+                          "row": dict(old_row),
+                          "created_at": "9999-12-31T23:59:59Z",
+                          "repo_key": rkey,
+                      })
+                      print(f"部分扫描保护，保留旧条目：{old_row['repo']} ({old_row['id']})")
+
+          # ID 冲突与防抢注解析
+          by_id: dict[str, list[dict]] = {}
+          for cand in candidates:
+              pid = cand["row"]["id"]
+              by_id.setdefault(pid, []).append(cand)
+
+          final_plugins: list[dict] = []
+          for pid, group in by_id.items():
+              if len(group) == 1:
+                  final_plugins.append(group[0]["row"])
+                  continue
+              incumbent_repo = old_owner_by_id.get(pid)
+              incumbent = next((c for c in group if c["repo_key"] == incumbent_repo), None)
+              if incumbent is not None:
+                  winner = incumbent
+              else:
+                  group_sorted = sorted(
+                      group,
+                      key=lambda c: (
+                          -int(c["row"].get("stars") or 0),
+                          c["created_at"] or "9999-12-31T23:59:59Z",
+                          c["repo_key"],
+                      ),
+                  )
+                  winner = group_sorted[0]
+              final_plugins.append(winner["row"])
+              for other in group:
+                  if other is not winner:
+                      print(
+                          f"::warning::插件 ID 冲突：{pid} 归属 {winner['row']['repo']}，"
+                          f"跳过 {other['row']['repo']}"
+                      )
+
+          final_plugins.sort(key=lambda r: (-int(r.get("stars") or 0), r["id"]))
+
+          changed = (
+              old_schema != 2
+              or old_mode != "topic-auto"
+              or old_topic != TOPIC
+              or old_plugins != final_plugins
+          )
+          if not changed:
+              print(f"目录无实质变化（共 {len(final_plugins)} 个插件，serial={old_serial}），跳过写入。")
+              sys.exit(0)
+
+          new_catalog = {
+              "schema": 2,
+              "mode": "topic-auto",
+              "topic": TOPIC,
+              "serial": old_serial + 1,
+              "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "plugins": final_plugins,
+          }
+          catalog_path.write_text(
+              json.dumps(new_catalog, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(f"已更新 catalog.json：共 {len(final_plugins)} 个插件，serial={new_catalog['serial']}")
+
+      - name: 提交更新并刷新 CDN 缓存
+        shell: bash
+        run: |
+          if git diff --quiet catalog.json; then
+            echo "catalog.json 无变更，无需提交。"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog.json
+          git commit -m "chore(catalog): 自动同步主题插件目录"
+          git push origin HEAD:main
+          curl -fsS --retry 3 --retry-delay 2 "https://purge.jsdelivr.net/gh/Destined-at-Dawn/linius-plugins@main/catalog.json"
+          echo ""

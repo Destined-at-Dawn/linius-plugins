@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Linius 插件目录黑名单",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "repos",
+    "owners",
+    "ids",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": 1,
+      "description": "黑名单格式版本号，固定为 1"
+    },
+    "repos": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 140,
+        "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$"
+      },
+      "description": "拉黑的 GitHub 仓库列表，格式为 作者/仓库名（匹配时不区分大小写）"
+    },
+    "owners": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 39,
+        "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+      },
+      "description": "拉黑的 GitHub 账号或组织名列表（匹配时不区分大小写）"
+    },
+    "ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 63,
+        "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+      },
+      "description": "拉黑的插件 ID 列表（小写字母、数字和连字符）"
+    },
+    "notes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "description": "拉黑原因说明，键为被拉黑的仓库、作者或插件 ID"
+    }
+  }
+}
